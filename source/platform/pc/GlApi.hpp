@@ -29,6 +29,9 @@ namespace Gl
 {
 const GLenum NONE = 0;
 const GLboolean FALSE_VALUE = 0;
+const GLenum TIME_ELAPSED = 0x88BF;
+const GLenum QUERY_RESULT = 0x8866;
+const GLenum QUERY_RESULT_AVAILABLE = 0x8867;
 const GLboolean TRUE_VALUE = 1;
 
 const GLbitfield DEPTH_BUFFER_BIT = 0x00000100;
@@ -429,7 +432,13 @@ const GLenum WAIT_FAILED = 0x911D;
     X(void, BindBufferBase, (GLenum target, GLuint index, GLuint buffer))                                             \
     X(void, ClearBufferData, (GLenum target, GLenum internalformat, GLenum format, GLenum type, const void* data))    \
     X(void, ClearTexImage, (GLuint texture, GLint level, GLenum format, GLenum type, const void* data))              \
-    X(const GLubyte*, GetStringi, (GLenum name, GLuint index))
+    X(const GLubyte*, GetStringi, (GLenum name, GLuint index))                                                        \
+    X(void, GenQueries, (GLsizei n, GLuint* ids))                                                                     \
+    X(void, DeleteQueries, (GLsizei n, const GLuint* ids))                                                            \
+    X(void, BeginQuery, (GLenum target, GLuint id))                                                                   \
+    X(void, EndQuery, (GLenum target))                                                                                \
+    X(void, GetQueryObjectuiv, (GLuint id, GLenum pname, GLuint* params))                                             \
+    X(void, GetQueryObjectui64v, (GLuint id, GLenum pname, GLuint64* params))
 
 namespace Gl
 {

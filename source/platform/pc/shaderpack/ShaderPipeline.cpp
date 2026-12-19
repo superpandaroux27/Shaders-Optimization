@@ -1,4 +1,5 @@
 #include "platform/pc/shaderpack/ShaderPipeline.hpp"
+#include "platform/pc/shaderpack/ShaderProfiler.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -17,6 +18,24 @@
 #include "platform/pc/shaderpack/ShaderPackManager.hpp"
 
 static const Logger sLog("Shaders");
+
+namespace
+{
+// LCE_SHADER_EXP selects experiments: unset or "all" = every experiment, "none" = baseline behaviour,
+// otherwise a comma separated list of names (depthskip, shadowblit, terrainbind).
+bool ExperimentEnabled(const char* name)
+{
+    static const std::string value = []() {
+        const char* env = std::getenv("LCE_SHADER_EXP");
+        return std::string(env != nullptr ? env : "all");
+    }();
+    if (value == "none" || value == "0")
+        return false;
+    if (value == "all")
+        return true;
+    return ("," + value + ",").find(std::string(",") + name + ",") != std::string::npos;
+}
+}
 
 namespace
 {
@@ -754,6 +773,7 @@ int ShaderPipeline::UniformLookup(const std::string& name, void* user)
 
 void ShaderPipeline::Unload()
 {
+    ShaderProfiler::Get().Release();
     mAlbedo.Release();
     mFxaa.Release();
     DestroyTargets();
@@ -814,6 +834,7 @@ void ShaderPipeline::Unload()
     mDrawProgram = nullptr;
     InvalidateDrawBufferCache();
     mUsesMemoryOps = false;
+    mSampledMask = 0;
     mLoaded = false;
     mBlockMapDirty = !mPendingBlockMap.empty();
 }
@@ -947,6 +968,13 @@ bool ShaderPipeline::Reload(int dimension)
     CreateImages(false);
     AllocateBufferObjects(false);
     mUsesMemoryOps = DetectMemoryOps();
+    mExpDepthSkip = ExperimentEnabled("depthskip");
+    mExpShadowBlitSkip = ExperimentEnabled("shadowblit");
+    mExpTerrainBind = ExperimentEnabled("terrainbind");
+    ScanSampledTextures();
+    LOG_INFO(sLog, "experiments: depthskip=%d shadowblit=%d terrainbind=%d; samples depthtex1=%d depthtex2=%d shadowtex1=%d",
+             mExpDepthSkip, mExpShadowBlitSkip, mExpTerrainBind, (mSampledMask & Sampled_Depth1) != 0,
+             (mSampledMask & Sampled_Depth2) != 0, (mSampledMask & Sampled_ShadowTex1) != 0);
     mSetupPending = true;
 
     mWidth = 0;
@@ -2232,6 +2260,8 @@ bool ShaderPipeline::BeginWorld(const ShaderWorldState& state, int screenWidth, 
     Gl::ClearBufferfi(Gl::DEPTH_STENCIL, 0, 1.0f, 0);
     Gl::BindFramebuffer(Gl::FRAMEBUFFER, 0);
 
+    ShaderProfiler::Get().BeginFrame();
+    ShaderProfiler::Get().Mark("setup");
     InvalidateDrawBufferCache();
     mInWorld = true;
     mInShadow = false;
@@ -2257,6 +2287,7 @@ bool ShaderPipeline::BeginWorld(const ShaderWorldState& state, int screenWidth, 
     }
     RunPasses(ShaderPass_Begin);
     Gl::BindFramebuffer(Gl::FRAMEBUFFER, 0);
+    ShaderProfiler::Get().Mark("opaque");
     return true;
 }
 
@@ -2321,19 +2352,23 @@ void ShaderPipeline::BeginTranslucent()
 {
     if (!mInWorld || mTranslucent)
         return;
+    ShaderProfiler::Get().Mark("prepare+depthcopy+deferred");
     if (!mPrepareDone)
     {
         mPrepareDone = true;
         RunPasses(ShaderPass_Prepare);
     }
-    CopyDepth(mDepthTextures[1]);
-    if (!mDepth2Copied)
+    // depthtex1 / depthtex2 are only blitted when some program samples them (experiment "depthskip").
+    if (!mExpDepthSkip || (mSampledMask & Sampled_Depth1) != 0)
+        CopyDepth(mDepthTextures[1]);
+    if (!mDepth2Copied && (!mExpDepthSkip || (mSampledMask & Sampled_Depth2) != 0))
         CopyDepth(mDepthTextures[2]);
     mDepth2Copied = true;
     Barrier();
     RunPasses(ShaderPass_Deferred);
     mTranslucent = true;
     mBoundProgram = nullptr;
+    ShaderProfiler::Get().Mark("translucent");
 }
 
 void ShaderPipeline::BeginHand()
@@ -2345,9 +2380,10 @@ void ShaderPipeline::BeginHand()
         mPrepareDone = true;
         RunPasses(ShaderPass_Prepare);
     }
-    if (!mDepth2Copied)
+    if (!mDepth2Copied && (!mExpDepthSkip || (mSampledMask & Sampled_Depth2) != 0))
         CopyDepth(mDepthTextures[2]);
     mDepth2Copied = true;
+    ShaderProfiler::Get().Mark("hand");
     mInHand = true;
     mStage = mTranslucent ? ShaderRenderStage_HandTranslucent : ShaderRenderStage_HandSolid;
     mBoundProgram = nullptr;
@@ -2363,6 +2399,7 @@ bool ShaderPipeline::BeginShadow()
 {
     if (!mInWorld || !ShadowEnabled() || mShadowFramebuffer == 0)
         return false;
+    ShaderProfiler::Get().Mark("shadow");
     Gl::BindFramebuffer(Gl::FRAMEBUFFER, mShadowFramebuffer);
     Gl::FramebufferTexture2D(Gl::FRAMEBUFFER, Gl::DEPTH_STENCIL_ATTACHMENT, Gl::TEXTURE_2D, mShadowDepth[0], 0);
     Gl::Disable(Gl::SCISSOR_TEST);
@@ -2390,6 +2427,11 @@ void ShaderPipeline::EndShadowOpaque()
 {
     if (!mInShadow)
         return;
+    if (mExpShadowBlitSkip && (mSampledMask & Sampled_ShadowTex1) == 0)
+    {
+        mShadowOpaqueCopied = true;  // nothing samples shadowtex1, so the opaque-only copy is never read
+        return;
+    }
     Gl::BindFramebuffer(Gl::READ_FRAMEBUFFER, mShadowFramebuffer);
     Gl::BindFramebuffer(Gl::DRAW_FRAMEBUFFER, mCopyFramebuffer);
     Gl::FramebufferTexture2D(Gl::DRAW_FRAMEBUFFER, Gl::DEPTH_STENCIL_ATTACHMENT, Gl::TEXTURE_2D, mShadowDepth[1], 0);
@@ -2409,6 +2451,7 @@ void ShaderPipeline::EndShadow()
         EndShadowOpaque();
     mShadowOpaqueCopied = false;
     mInShadow = false;
+    ShaderProfiler::Get().Mark("shadow-mips+opaque");
     for (int index = 0; index < 2; ++index)
     {
         Gl::ActiveTexture(Gl::TEXTURE0);
@@ -2527,6 +2570,7 @@ const ShaderLinkedProgram* ShaderPipeline::SelectProgram(ShaderAdapter adapter, 
         mCurrentSource = source;
         if (!linked->images.empty())
             mUsesMemoryOps = true;
+        NoteLinked(*linked);
     }
     return linked;
 }
@@ -2644,12 +2688,15 @@ bool ShaderPipeline::PrepareTargets(const ShaderLinkedProgram* program, ShaderDr
 
 void ShaderPipeline::BindTerrainData(GLuint vertexTexture, GLuint quadTexture)
 {
+    // Sampler objects are ignored for buffer textures, so the two BindSampler calls only cost driver time.
     Gl::ActiveTexture(Gl::TEXTURE0 + ShaderTextureUnit_TerrainVertices);
     Gl::BindTexture(Gl::TEXTURE_BUFFER, vertexTexture);
-    Gl::BindSampler(ShaderTextureUnit_TerrainVertices, 0);
+    if (!mExpTerrainBind)
+        Gl::BindSampler(ShaderTextureUnit_TerrainVertices, 0);
     Gl::ActiveTexture(Gl::TEXTURE0 + ShaderTextureUnit_QuadData);
     Gl::BindTexture(Gl::TEXTURE_BUFFER, quadTexture);
-    Gl::BindSampler(ShaderTextureUnit_QuadData, 0);
+    if (!mExpTerrainBind)
+        Gl::BindSampler(ShaderTextureUnit_QuadData, 0);
     Gl::ActiveTexture(Gl::TEXTURE0);
 }
 
@@ -2815,6 +2862,54 @@ void ShaderPipeline::BindImages(const ShaderLinkedProgram& program)
     }
 }
 
+unsigned ShaderPipeline::SampledBits(const ShaderLinkedProgram& program)
+{
+    unsigned bits = 0;
+    for (const ShaderLinkedProgram::Sampler& sampler : program.samplers)
+    {
+        if (sampler.source == ShaderSource_DepthTex1)
+            bits |= Sampled_Depth1;
+        else if (sampler.source == ShaderSource_DepthTex2)
+            bits |= Sampled_Depth2;
+        else if (sampler.source == ShaderSource_ShadowTex1)
+            bits |= Sampled_ShadowTex1;
+    }
+    return bits;
+}
+
+void ShaderPipeline::NoteLinked(const ShaderLinkedProgram& program)
+{
+    if (program.usageScanned)
+        return;
+    mSampledMask |= SampledBits(program);
+    const_cast<ShaderLinkedProgram&>(program).usageScanned = true;
+}
+
+void ShaderPipeline::ScanSampledTextures()
+{
+    mSampledMask = 0;
+    for (int program = 0; program < ShaderGbuffer_Count; ++program)
+    {
+        const ShaderProgramSource* source = mPrograms.Gbuffer(program);
+        if (source == nullptr)
+            continue;
+        for (const ShaderLinkedProgram& linked : source->linked)
+            NoteLinked(linked);
+        for (const ShaderComputeSource& compute : source->compute)
+            NoteLinked(compute.linked);
+    }
+    for (int family = 0; family < ShaderPass_FamilyCount; ++family)
+    {
+        for (const ShaderProgramSource* pass : mPrograms.Passes(family))
+        {
+            for (const ShaderLinkedProgram& linked : pass->linked)
+                NoteLinked(linked);
+            for (const ShaderComputeSource& compute : pass->compute)
+                NoteLinked(compute.linked);
+        }
+    }
+}
+
 bool ShaderPipeline::DetectMemoryOps() const
 {
     // glMemoryBarrier is only meaningful for incoherent writes (image stores, SSBOs, compute).
@@ -2913,6 +3008,7 @@ void ShaderPipeline::RunCompute(ShaderProgramSource& pass, ShaderComputeSource& 
         }
         return;
     }
+    NoteLinked(*program);
     Gl::UseProgram(program->name);
     ShaderLinkedProgram& mutableProgram = const_cast<ShaderLinkedProgram&>(*program);
     if (program->frameStamp != mFrame)
@@ -3354,6 +3450,7 @@ void ShaderPipeline::EndWorld(GLuint mainFramebuffer, int screenWidth, int scree
     BeginTranslucent();
     mInHand = false;
 
+    ShaderProfiler::Get().Mark("composite+final");
     Barrier();
     RunPasses(ShaderPass_Composite);
     GLuint finalTarget = mFxaa.Target(screenWidth, screenHeight);
@@ -3398,4 +3495,5 @@ void ShaderPipeline::EndWorld(GLuint mainFramebuffer, int screenWidth, int scree
     mInWorld = false;
     mStage = ShaderRenderStage_None;
     mBoundProgram = nullptr;
+    ShaderProfiler::Get().EndFrame();
 }

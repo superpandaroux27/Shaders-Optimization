@@ -111,6 +111,7 @@ struct ShaderLinkedProgram
     std::vector<Image> images;
     unsigned long long frameStamp = ~0ull;
     std::vector<float> drawCache;
+    bool usageScanned = false;  // sampler usage already folded into the pipeline's sampled-texture mask
 };
 
 struct ShaderComputeSource

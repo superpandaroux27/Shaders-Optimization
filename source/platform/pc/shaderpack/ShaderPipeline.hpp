@@ -274,6 +274,16 @@ private:
     void Barrier();
     void SetDrawBuffers(int slot, GLuint framebuffer, int count, const GLenum* buffers);
     void InvalidateDrawBufferCache();
+    // Experimental (tree B): which depth / shadow textures any linked program actually samples.
+    enum SampledTexture
+    {
+        Sampled_Depth1 = 1,
+        Sampled_Depth2 = 2,
+        Sampled_ShadowTex1 = 4
+    };
+    static unsigned SampledBits(const ShaderLinkedProgram& program);
+    void ScanSampledTextures();
+    void NoteLinked(const ShaderLinkedProgram& program);
     bool DetectMemoryOps() const;
     void ApplyPassBlend(const ShaderProgramSource& pass, const std::vector<int>& written);
     void CreateNoiseTexture();
@@ -392,6 +402,10 @@ private:
     // True only when the loaded pack really uses compute, image or SSBO writes. The
     // mComputeSupported/mImagesSupported/mBuffersSupported flags describe the driver, not the pack.
     bool mUsesMemoryOps = false;
+    unsigned mSampledMask = 0;
+    bool mExpDepthSkip = false;
+    bool mExpShadowBlitSkip = false;
+    bool mExpTerrainBind = false;
     std::vector<int> mPendingBlockMap;
     bool mBlockMapDirty = false;
 

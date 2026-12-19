@@ -68,37 +68,3 @@ Further terrain batching requires shared vertex storage and correct per-chunk
 transforms. It should be implemented and measured separately. Keep the current
 normal/tangent/mid-UV data until an equivalent precomputed representation has
 been validated; replacing it with approximate attributes can change pack output.
-
-## Second pass: CPU overhead and stalls
-
-These changes keep the rendered output identical. They remove per-draw / per-frame work and a few
-avoidable GPU stalls. As with the first pass, no FPS figure is claimed for a particular GPU or pack.
-
-- **Memory barriers only when used.** `Barrier()` used to issue `glMemoryBarrier(GL_ALL_BARRIER_BITS)`
-  whenever the *driver* supported compute/images/SSBOs (any GL 4.3 GPU), several times per frame, even
-  for packs that use none of them. `mUsesMemoryOps` is now set only when the loaded pack has compute
-  shaders, image uniforms, SSBO buffer objects or custom images (programs that link later and reveal an
-  image also switch it on).
-- **Per-program property cache.** `PrepareTargets` parsed the program's `blend.*` properties (string
-  concatenation, `std::map` lookups, an `istringstream` split) on every draw. They are constant for a
-  loaded pack, so they are computed once per program and pass (`ShaderProgramCache`). `RunPass` does the
-  same for `scale.*` and `flip.*`.
-- **`glDrawBuffers` skipped when unchanged.** Draw-buffer state is per framebuffer, so an identical list
-  on the same framebuffer is not re-issued. The cache is invalidated when a framebuffer is recreated, at
-  `BeginShadow` and `BeginWorld`.
-- **No recompile on dimension change.** A dimension change used to unload and recompile every program.
-  The dimension only selects the pack's `world<N>/` folder, so the reload is skipped when the new
-  dimension resolves to the same folder. Render targets are still recreated, temporal history is
-  cleared and the `setup` pass runs again, as after a reload.
-- **Options revision counter.** `RefreshMappings()` serialised every pack option every frame to detect
-  changes; it now compares a revision counter (`ShaderPackOptions::Revision()`).
-- **Entity id cache.** `SetEntity` allocated and lower-cased strings for every entity, twice per frame.
-  The mapped id is now cached per entity type (`Entity::getEncodeId()` depends only on the type).
-- **Shadow culling matrix.** The projection * view product was rebuilt for every chunk and entity in the
-  shadow pass; it is now built once per call.
-
-Tests: `tools/tests/shader_pipeline_cache_test.cpp` links the real `ShaderPipeline.cpp` against a
-recording GL double. Without `-DLCE_EXPECT_CACHES` its output assertions also pass on the pre-patch
-code, which is how the cached results were checked against the original. It needs GCC/Clang
-(`-fno-access-control`) and links every `platform/pc/shaderpack/*.cpp` except `ShaderPackBridge.cpp`,
-plus stubs for `Logger::Write`, `PcSaveRoot`, `XGetLanguage` and an stb_image implementation.

@@ -324,6 +324,7 @@ void ScanText(const std::string& source, const std::string& path, FileScan& scan
 
 void ShaderPackOptions::Discover(const ShaderPack& pack, std::vector<std::string>& errors)
 {
+    ++mRevision;
     mOptions.clear();
     mIndex.clear();
     std::map<std::string, FileScan> scans;
@@ -449,12 +450,14 @@ bool ShaderPackOptions::SetValue(const std::string& name, const std::string& val
         mValues.erase(name);
     else
         mValues[name] = value;
+    ++mRevision;
     return true;
 }
 
 void ShaderPackOptions::ResetAll()
 {
     mValues.clear();
+    ++mRevision;
 }
 
 void ShaderPackOptions::CycleValue(const std::string& name, int direction)
@@ -472,6 +475,7 @@ void ShaderPackOptions::CycleValue(const std::string& name, int direction)
 
 void ShaderPackOptions::LoadValues(const std::string& text)
 {
+    ++mRevision;
     mValues.clear();
     ForEachLine(text, [&](const std::string& rawLine, bool) {
         std::string line = Trim(rawLine);

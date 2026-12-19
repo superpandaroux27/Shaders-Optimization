@@ -272,6 +272,9 @@ private:
     void BindImages(const ShaderLinkedProgram& program);
     void RunCompute(ShaderProgramSource& pass, ShaderComputeSource& compute);
     void Barrier();
+    void SetDrawBuffers(int slot, GLuint framebuffer, int count, const GLenum* buffers);
+    void InvalidateDrawBufferCache();
+    bool DetectMemoryOps() const;
     void ApplyPassBlend(const ShaderProgramSource& pass, const std::vector<int>& written);
     void CreateNoiseTexture();
     void CreateDefaultTextures();
@@ -302,6 +305,7 @@ private:
     bool mReloadRequested = true;
     bool mLoaded = false;
     std::string mWorld;
+    std::vector<std::string> mWorldFolders;  // world<N> folders present in the loaded pack
     int mDimension = 0x7fffffff;
     std::vector<std::string> mErrors;
     ShaderProgramSet mPrograms;
@@ -317,6 +321,13 @@ private:
     GLuint mCompositeFramebuffer = 0;
     GLuint mCopyFramebuffer = 0;
     GLuint mAttached[8] = {};
+    struct DrawBufferState
+    {
+        GLuint framebuffer = 0;
+        int count = -1;
+        GLenum buffers[8] = {};
+    };
+    DrawBufferState mDrawBufferCache[2];
     int mWidth = 0;
     int mHeight = 0;
     int mScreenWidth = 0;
@@ -378,6 +389,9 @@ private:
     bool mImagesSupported = false;
     bool mBuffersSupported = false;
     bool mSetupPending = false;
+    // True only when the loaded pack really uses compute, image or SSBO writes. The
+    // mComputeSupported/mImagesSupported/mBuffersSupported flags describe the driver, not the pack.
+    bool mUsesMemoryOps = false;
     std::vector<int> mPendingBlockMap;
     bool mBlockMapDirty = false;
 

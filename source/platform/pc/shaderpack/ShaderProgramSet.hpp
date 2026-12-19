@@ -127,6 +127,25 @@ struct ShaderComputeSource
     bool attempted = false;
 };
 
+// Values the pipeline derives from shaders.properties for one program. They never change while a
+// pack stays loaded, so they are computed on first use instead of on every draw / every frame.
+struct ShaderProgramCache
+{
+    struct Target
+    {
+        bool valid = false;
+        bool blendOverride = false;
+        bool blendEnable = false;
+        GLenum blend[4] = {};
+        unsigned int bufferBlendOff = 0;
+    };
+
+    Target target[2];  // [0] gbuffer draw, [1] shadow draw
+    bool passValid = false;
+    float passScale = 1.0f;
+    bool passFlip[16] = {};
+};
+
 struct ShaderProgramSource
 {
     std::string name;
@@ -141,6 +160,7 @@ struct ShaderProgramSource
     ShaderLinkedProgram linked[ShaderAdapter_Count];
     bool attempted[ShaderAdapter_Count] = {};
     std::vector<ShaderComputeSource> compute;
+    ShaderProgramCache cache;
 };
 
 class ShaderProgramSet

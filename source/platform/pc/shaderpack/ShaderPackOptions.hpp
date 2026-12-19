@@ -45,6 +45,9 @@ public:
 
     void LoadValues(const std::string& text);
     std::string SaveValues() const;
+    // Bumped whenever the option set or any stored value changes; lets callers detect changes
+    // without serialising every option each frame.
+    unsigned long long Revision() const { return mRevision; }
 
     ShaderMacros Macros() const;
     std::string ApplyToSource(const std::string& source) const;
@@ -55,6 +58,7 @@ private:
     std::vector<ShaderOption> mOptions;
     std::map<std::string, size_t> mIndex;
     std::map<std::string, std::string> mValues;
+    unsigned long long mRevision = 0;
 };
 
 #endif

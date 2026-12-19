@@ -812,6 +812,8 @@ void ShaderPipeline::Unload()
     mEmptyVertexArray = 0;
     mBoundProgram = nullptr;
     mDrawProgram = nullptr;
+    InvalidateDrawBufferCache();
+    mUsesMemoryOps = false;
     mLoaded = false;
     mBlockMapDirty = !mPendingBlockMap.empty();
 }
@@ -837,11 +839,14 @@ bool ShaderPipeline::Reload(int dimension)
         return false;
 
     mWorld.clear();
+    mWorldFolders.clear();
     if (!internal)
     {
         std::string world = "world" + std::to_string(dimension);
-        std::vector<std::string> folders = pack->WorldFolders();
-        mWorld = std::find(folders.begin(), folders.end(), world) != folders.end() ? world : std::string();
+        mWorldFolders = pack->WorldFolders();
+        mWorld = std::find(mWorldFolders.begin(), mWorldFolders.end(), world) != mWorldFolders.end()
+                     ? world
+                     : std::string();
     }
 
     const ShaderPackProperties& properties = manager.Properties();
@@ -941,6 +946,7 @@ bool ShaderPipeline::Reload(int dimension)
         CreateShadowTargets();
     CreateImages(false);
     AllocateBufferObjects(false);
+    mUsesMemoryOps = DetectMemoryOps();
     mSetupPending = true;
 
     mWidth = 0;
@@ -1683,6 +1689,7 @@ void ShaderPipeline::DestroyTargets()
         *framebuffer = 0;
     }
     std::memset(mAttached, 0, sizeof(mAttached));
+    InvalidateDrawBufferCache();
     mWidth = mHeight = 0;
 }
 
@@ -1856,6 +1863,7 @@ void ShaderPipeline::DestroyShadowTargets()
     if (mShadowFramebuffer != 0)
         Gl::DeleteFramebuffers(1, &mShadowFramebuffer);
     mShadowFramebuffer = 0;
+    InvalidateDrawBufferCache();
 }
 
 bool ShaderPipeline::ShadowEnabled() const
@@ -2130,6 +2138,24 @@ void ShaderPipeline::EvaluateCustomUniforms()
 
 bool ShaderPipeline::BeginWorld(const ShaderWorldState& state, int screenWidth, int screenHeight)
 {
+    if (!mReloadRequested && mLoaded && state.dimension != mDimension)
+    {
+        // The dimension only selects the pack's world<N>/ override folder. When the new dimension
+        // resolves to the same folder (usually none), every program is identical, so skip the
+        // unload + recompile (a multi-second stall) and only reset the per-dimension state.
+        std::string world = "world" + std::to_string(state.dimension);
+        std::string resolved = std::find(mWorldFolders.begin(), mWorldFolders.end(), world) != mWorldFolders.end()
+                                   ? world
+                                   : std::string();
+        if (resolved == mWorld)
+        {
+            mDimension = state.dimension;
+            mHasPrevious = false;
+            mSetupPending = true;
+            mWidth = 0;   // recreate render targets so no history survives the dimension change
+            mHeight = 0;
+        }
+    }
     if (mReloadRequested || state.dimension != mDimension)
     {
         mReloadRequested = false;
@@ -2206,6 +2232,7 @@ bool ShaderPipeline::BeginWorld(const ShaderWorldState& state, int screenWidth, 
     Gl::ClearBufferfi(Gl::DEPTH_STENCIL, 0, 1.0f, 0);
     Gl::BindFramebuffer(Gl::FRAMEBUFFER, 0);
 
+    InvalidateDrawBufferCache();
     mInWorld = true;
     mInShadow = false;
     mInHand = false;
@@ -2344,6 +2371,7 @@ bool ShaderPipeline::BeginShadow()
     Gl::StencilMask(0xFF);
     GLenum buffers[2] = {Gl::COLOR_ATTACHMENT0, Gl::COLOR_ATTACHMENT0 + 1};
     Gl::DrawBuffers(2, buffers);
+    InvalidateDrawBufferCache();
     Gl::Viewport(0, 0, mShadowResolution, mShadowResolution);
     Gl::ClearBufferfi(Gl::DEPTH_STENCIL, 0, 1.0f, 0);
     for (int index = 0; index < 2; ++index)
@@ -2495,8 +2523,31 @@ const ShaderLinkedProgram* ShaderPipeline::SelectProgram(ShaderAdapter adapter, 
             LOG_ERROR(sLog, "%s", error.c_str());
     }
     if (linked != nullptr)
+    {
         mCurrentSource = source;
+        if (!linked->images.empty())
+            mUsesMemoryOps = true;
+    }
     return linked;
+}
+
+void ShaderPipeline::InvalidateDrawBufferCache()
+{
+    for (DrawBufferState& state : mDrawBufferCache)
+        state = DrawBufferState();
+}
+
+// glDrawBuffers is per-framebuffer state, so an identical list on the same framebuffer is a no-op.
+void ShaderPipeline::SetDrawBuffers(int slot, GLuint framebuffer, int count, const GLenum* buffers)
+{
+    DrawBufferState& state = mDrawBufferCache[slot];
+    if (state.framebuffer == framebuffer && state.count == count
+        && std::memcmp(state.buffers, buffers, sizeof(GLenum) * static_cast<size_t>(count)) == 0)
+        return;
+    Gl::DrawBuffers(count, buffers);
+    state.framebuffer = framebuffer;
+    state.count = count;
+    std::memcpy(state.buffers, buffers, sizeof(GLenum) * static_cast<size_t>(count));
 }
 
 bool ShaderPipeline::PrepareTargets(const ShaderLinkedProgram* program, ShaderDrawTarget& target)
@@ -2518,7 +2569,7 @@ bool ShaderPipeline::PrepareTargets(const ShaderLinkedProgram* program, ShaderDr
                 break;
             buffers[count++] = buffer < 2 && mShadowColor[buffer] != 0 ? Gl::COLOR_ATTACHMENT0 + buffer : Gl::NONE;
         }
-        Gl::DrawBuffers(count, buffers);
+        SetDrawBuffers(1, mShadowFramebuffer, count, buffers);
     }
     else
     {
@@ -2543,41 +2594,51 @@ bool ShaderPipeline::PrepareTargets(const ShaderLinkedProgram* program, ShaderDr
             mColor[buffer].mipDirty[color.current] = true;
             ++count;
         }
-        Gl::DrawBuffers(count, buffers);
+        SetDrawBuffers(0, mGbufferFramebuffer, count, buffers);
     }
 
-    target.blendOverride = false;
-    std::string blend = ProgramProperty("blend.", mCurrentSource->name);
-    std::vector<std::string> parts = Split(blend);
-    if (parts.size() == 1 && (parts[0] == "off" || parts[0] == "false"))
+    // The blend overrides come from shaders.properties and are constant per program, so they are
+    // parsed once instead of on every draw call.
+    ShaderProgramCache::Target& cached = mCurrentSource->cache.target[mInShadow ? 1 : 0];
+    if (!cached.valid)
     {
-        target.blendOverride = true;
-        target.blendEnable = false;
-    }
-    else if (parts.size() >= 4)
-    {
-        bool valid = true;
-        for (int index = 0; index < 4; ++index)
+        cached = ShaderProgramCache::Target();
+        std::string blend = ProgramProperty("blend.", mCurrentSource->name);
+        std::vector<std::string> parts = Split(blend);
+        if (parts.size() == 1 && (parts[0] == "off" || parts[0] == "false"))
         {
-            bool factorValid = false;
-            target.blend[index] = BlendFactor(parts[index], factorValid);
-            valid = valid && factorValid;
+            cached.blendOverride = true;
+            cached.blendEnable = false;
         }
-        if (valid)
+        else if (parts.size() >= 4)
         {
-            target.blendOverride = true;
-            target.blendEnable = true;
+            bool valid = true;
+            for (int index = 0; index < 4; ++index)
+            {
+                bool factorValid = false;
+                cached.blend[index] = BlendFactor(parts[index], factorValid);
+                valid = valid && factorValid;
+            }
+            if (valid)
+            {
+                cached.blendOverride = true;
+                cached.blendEnable = true;
+            }
         }
+        for (int index = 0; index < count && index < static_cast<int>(drawBuffers.size()); ++index)
+        {
+            std::string name = mInShadow ? "shadowcolor" + std::to_string(drawBuffers[index])
+                                         : "colortex" + std::to_string(drawBuffers[index]);
+            std::string value = ProgramProperty("blend.", mCurrentSource->name + "." + name);
+            if (value == "off" || value == "false")
+                cached.bufferBlendOff |= 1u << index;
+        }
+        cached.valid = true;
     }
-    target.bufferBlendOff = 0;
-    for (int index = 0; index < count && index < static_cast<int>(drawBuffers.size()); ++index)
-    {
-        std::string name = mInShadow ? "shadowcolor" + std::to_string(drawBuffers[index])
-                                     : "colortex" + std::to_string(drawBuffers[index]);
-        std::string value = ProgramProperty("blend.", mCurrentSource->name + "." + name);
-        if (value == "off" || value == "false")
-            target.bufferBlendOff |= 1u << index;
-    }
+    target.blendOverride = cached.blendOverride;
+    target.blendEnable = cached.blendEnable;
+    std::memcpy(target.blend, cached.blend, sizeof(target.blend));
+    target.bufferBlendOff = cached.bufferBlendOff;
     return true;
 }
 
@@ -2754,9 +2815,50 @@ void ShaderPipeline::BindImages(const ShaderLinkedProgram& program)
     }
 }
 
+bool ShaderPipeline::DetectMemoryOps() const
+{
+    // glMemoryBarrier is only meaningful for incoherent writes (image stores, SSBOs, compute).
+    // Ordinary framebuffer rendering followed by texture sampling needs no barrier.
+    if (!mImages.empty())
+        return true;
+    for (const BufferObject& object : mBufferObjects)
+    {
+        if (object.buffer != 0 || object.bytes != 0 || !object.file.empty())
+            return true;
+    }
+    for (int program = 0; program < ShaderGbuffer_Count; ++program)
+    {
+        const ShaderProgramSource* source = mPrograms.Gbuffer(program);
+        if (source == nullptr)
+            continue;
+        if (!source->compute.empty())
+            return true;
+        for (const ShaderLinkedProgram& linked : source->linked)
+        {
+            if (!linked.images.empty())
+                return true;
+        }
+    }
+    for (int family = 0; family < ShaderPass_FamilyCount; ++family)
+    {
+        for (const ShaderProgramSource* pass : mPrograms.Passes(family))
+        {
+            if (!pass->compute.empty())
+                return true;
+            for (const ShaderLinkedProgram& linked : pass->linked)
+            {
+                if (!linked.images.empty())
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
 void ShaderPipeline::Barrier()
 {
-    if (Gl::MemoryBarrier != nullptr && (mComputeSupported || mImagesSupported || mBuffersSupported))
+    if (mUsesMemoryOps && Gl::MemoryBarrier != nullptr
+        && (mComputeSupported || mImagesSupported || mBuffersSupported))
         Gl::MemoryBarrier(Gl::ALL_BARRIER_BITS);
 }
 
@@ -3166,10 +3268,27 @@ void ShaderPipeline::RunPass(ShaderProgramSource& pass, bool final, GLuint mainF
         for (int attachment = count; attachment < 8; ++attachment)
             Gl::FramebufferTexture2D(Gl::FRAMEBUFFER, Gl::COLOR_ATTACHMENT0 + attachment, Gl::TEXTURE_2D, 0, 0);
         Gl::DrawBuffers(count, buffers);
-        float scale = 1.0f;
-        std::string value = ProgramProperty("scale.", pass.name);
-        if (!value.empty())
-            scale = std::max(0.0f, std::min(1.0f, static_cast<float>(std::atof(Split(value)[0].c_str()))));
+        ShaderProgramCache& passCache = pass.cache;
+        if (!passCache.passValid)
+        {
+            // shaders.properties lookups are constant while the pack is loaded; do them once per pass.
+            passCache.passScale = 1.0f;
+            std::string value = ProgramProperty("scale.", pass.name);
+            if (!value.empty())
+                passCache.passScale =
+                    std::max(0.0f, std::min(1.0f, static_cast<float>(std::atof(Split(value)[0].c_str()))));
+            static const char* const kLegacy[8] = {"gcolor", "gdepth", "gnormal", "composite",
+                                                   "gaux1",  "gaux2",  "gaux3",   "gaux4"};
+            for (int buffer = 0; buffer < 16; ++buffer)
+            {
+                std::string flip = ProgramProperty("flip.", pass.name + ".colortex" + std::to_string(buffer));
+                if (flip.empty() && buffer < 8)
+                    flip = ProgramProperty("flip.", pass.name + "." + kLegacy[buffer]);
+                passCache.passFlip[buffer] = ParseBool(flip, true);
+            }
+            passCache.passValid = true;
+        }
+        const float scale = passCache.passScale;
         Gl::Viewport(0, 0, std::max(1, static_cast<int>(width * scale)), std::max(1, static_cast<int>(height * scale)));
     }
 
@@ -3209,16 +3328,9 @@ void ShaderPipeline::RunPass(ShaderProgramSource& pass, bool final, GLuint mainF
     {
         for (int buffer : written)
         {
-            std::string flip = ProgramProperty("flip.", pass.name + ".colortex" + std::to_string(buffer));
-            if (flip.empty() && buffer < 8)
-            {
-                static const char* const kLegacy[8] = {"gcolor", "gdepth", "gnormal", "composite",
-                                                       "gaux1",  "gaux2",  "gaux3",   "gaux4"};
-                flip = ProgramProperty("flip.", pass.name + "." + kLegacy[buffer]);
-            }
             ColorTarget& target = mColor[buffer];
             target.mipDirty[1 - target.current] = true;
-            if (ParseBool(flip, true))
+            if (pass.cache.passFlip[buffer])
                 target.current = 1 - target.current;
         }
         for (int attachment = 0; attachment < 8; ++attachment)

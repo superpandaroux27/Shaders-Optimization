@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "game/client/render/BlockRenderer.hpp"
@@ -72,7 +73,13 @@ struct Mappings
 
 Mappings sMappings;
 const ShaderPack* sMappedPack = nullptr;
-std::string sMappedOptions;
+unsigned long long sMappedRevision = ~0ull;
+size_t sMappedOptionCount = ~static_cast<size_t>(0);
+// Entity name -> mapped id is fixed for a given entity type, so it is resolved once per type
+// (Entity::getEncodeId() is just EntityIO::getKey(GetType())) instead of allocating strings per entity.
+std::unordered_map<unsigned long long, int> sEntityIdByType;
+int sCurrentPlayerEntityId = -1;
+bool sHasCurrentPlayerEntity = false;
 bool sBiomeConstantsSet = false;
 bool sActive = false;
 bool sPackFrame = false;
@@ -578,16 +585,22 @@ void RefreshMappings()
 {
     ShaderPackManager& manager = ShaderPackManager::Get();
     const ShaderPack* pack = manager.ActivePack();
-    std::string options = manager.Options().SaveValues();
-    if (pack == sMappedPack && options == sMappedOptions)
+    const ShaderPackOptions& packOptions = manager.Options();
+    if (pack == sMappedPack && packOptions.Revision() == sMappedRevision
+        && packOptions.Options().size() == sMappedOptionCount)
         return;
     sMappedPack = pack;
-    sMappedOptions = options;
+    sMappedRevision = packOptions.Revision();
+    sMappedOptionCount = packOptions.Options().size();
+    sEntityIdByType.clear();
     if (pack == nullptr)
         return;
     BuildBlockMap();
     BuildNameMap("entity.properties", "entity.", sMappings.entities);
     BuildNameMap("item.properties", "item.", sMappings.items);
+    auto currentPlayer = sMappings.entities.find("minecraft:current_player");
+    sHasCurrentPlayerEntity = currentPlayer != sMappings.entities.end();
+    sCurrentPlayerEntityId = sHasCurrentPlayerEntity ? currentPlayer->second : -1;
     ShaderPipeline::Get().SetBlockMap(sMappings.blocks);
 }
 }
@@ -922,15 +935,30 @@ void SetEntity(Entity* entity)
     if (entity != nullptr)
     {
         Minecraft* minecraft = Minecraft::GetInstance();
-        std::string name = Lower(Narrow(entity->getEncodeId()));
-        if (minecraft->mPlayer != nullptr && entity == static_cast<Entity*>(minecraft->mPlayer.get())
-            && sMappings.entities.count("minecraft:current_player"))
-            name = "minecraft:current_player";
-        else if (eTYPE_DERIVED_FROM(EntityType::PLAYER, entity->GetType()))
-            name = "minecraft:player";
-        auto found = sMappings.entities.find(name);
-        if (found != sMappings.entities.end())
-            id = found->second;
+        if (sHasCurrentPlayerEntity && minecraft->mPlayer != nullptr
+            && entity == static_cast<Entity*>(minecraft->mPlayer.get()))
+        {
+            id = sCurrentPlayerEntityId;
+        }
+        else
+        {
+            const unsigned long long type = entity->GetType();
+            auto cached = sEntityIdByType.find(type);
+            if (cached != sEntityIdByType.end())
+            {
+                id = cached->second;
+            }
+            else
+            {
+                std::string name = Lower(Narrow(entity->getEncodeId()));
+                if (eTYPE_DERIVED_FROM(EntityType::PLAYER, type))
+                    name = "minecraft:player";
+                auto found = sMappings.entities.find(name);
+                if (found != sMappings.entities.end())
+                    id = found->second;
+                sEntityIdByType[type] = id;
+            }
+        }
     }
     ShaderPipeline::Get().SetEntityId(id);
 }

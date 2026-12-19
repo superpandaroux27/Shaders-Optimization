@@ -1641,10 +1641,9 @@ int LevelRenderer::renderChunks(int first, int count, int layer, double partialT
 
 namespace
 {
-bool ShadowBoxVisible(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, double cameraX,
-                      double cameraY, double cameraZ, const float* view, const float* projection)
+// projection * view, built once per shadow pass instead of once per chunk / entity.
+void ShadowCullMatrix(const float* view, const float* projection, float* matrix)
 {
-    float matrix[16];
     for (int column = 0; column < 4; ++column)
     {
         for (int row = 0; row < 4; ++row)
@@ -1655,7 +1654,11 @@ bool ShadowBoxVisible(double minX, double minY, double minZ, double maxX, double
             matrix[column * 4 + row] = sum;
         }
     }
+}
 
+bool ShadowBoxVisible(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, double cameraX,
+                      double cameraY, double cameraZ, const float* matrix)
+{
     int outside[4] = {0, 0, 0, 0};
     for (int corner = 0; corner < 8; ++corner)
     {
@@ -1678,11 +1681,10 @@ bool ShadowBoxVisible(double minX, double minY, double minZ, double maxX, double
     return outside[0] < 8 && outside[1] < 8 && outside[2] < 8 && outside[3] < 8;
 }
 
-bool ShadowChunkVisible(const ClipChunk* chunk, double cameraX, double cameraY, double cameraZ, const float* view,
-                        const float* projection)
+bool ShadowChunkVisible(const ClipChunk* chunk, double cameraX, double cameraY, double cameraZ, const float* matrix)
 {
     return ShadowBoxVisible(chunk->mMinX, chunk->mMinY, chunk->mMinZ, chunk->mMaxX, chunk->mMaxY, chunk->mMaxZ, cameraX,
-                            cameraY, cameraZ, view, projection);
+                            cameraY, cameraZ, matrix);
 }
 }
 
@@ -1712,6 +1714,8 @@ int LevelRenderer::renderShadowChunks(int layer, double partialTick, float dista
     }
 
     double maxDistanceSq = distance > 0.0f ? (double)distance * (double)distance : 1.0e30;
+    float cullMatrix[16];
+    ShadowCullMatrix(shadowView, shadowProjection, cullMatrix);
     bool running = true;
     unsigned int mask = (unsigned int)(4 << (layer & 0x3f)) & 0xff;
     int drawn = 0;
@@ -1732,7 +1736,7 @@ int LevelRenderer::renderShadowChunks(int layer, double partialTick, float dista
             continue;
         }
 
-        if (!ShadowChunkVisible(chunk, camX, camY, camZ, shadowView, shadowProjection))
+        if (!ShadowChunkVisible(chunk, camX, camY, camZ, cullMatrix))
         {
             continue;
         }
@@ -1777,6 +1781,8 @@ int LevelRenderer::renderShadowEntities(double partialTick, float distance, cons
     mEntityRenderDispatcher->setPosition(camX, camY, camZ);
 
     double maxDistanceSq = distance > 0.0f ? (double)distance * (double)distance : 1.0e30;
+    float cullMatrix[16];
+    ShadowCullMatrix(shadowView, shadowProjection, cullMatrix);
     int drawn = 0;
     mMinecraft->mGameRenderer->turnOnLightLayer(partialTick);
 
@@ -1802,8 +1808,7 @@ int LevelRenderer::renderShadowEntities(double partialTick, float distance, cons
             AABB* box = entity->mBoundingBox;
             if (box != NULL
                 && !ShadowBoxVisible(box->mMinX - 0.5, box->mMinY - 0.5, box->mMinZ - 0.5, box->mMaxX + 0.5,
-                                     box->mMaxY + 0.5, box->mMaxZ + 0.5, camX, camY, camZ, shadowView,
-                                     shadowProjection))
+                                     box->mMaxY + 0.5, box->mMaxZ + 0.5, camX, camY, camZ, cullMatrix))
             {
                 continue;
             }
@@ -1863,8 +1868,7 @@ int LevelRenderer::renderShadowEntities(double partialTick, float distance, cons
                 }
 
                 if (!ShadowBoxVisible(position.x - 1.0, position.y - 1.0, position.z - 1.0, position.x + 2.0,
-                                      position.y + 2.0, position.z + 2.0, camX, camY, camZ, shadowView,
-                                      shadowProjection))
+                                      position.y + 2.0, position.z + 2.0, camX, camY, camZ, cullMatrix))
                 {
                     continue;
                 }

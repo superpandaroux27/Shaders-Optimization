@@ -41,6 +41,13 @@ At load the log line `experiments: ...` shows what is active and which textures 
 - `compositecache`: composite passes skip `glFramebufferTexture2D` for attachments that already hold the
   right texture and skip an identical `glDrawBuffers`.
 
+`compositecache` also changes how a batch of composite passes (`RunPasses`) runs: the composite framebuffer is
+bound once per batch instead of twice per pass, the fixed raster state (6x `glDisable`, colour/depth mask) is
+set once per batch, the 8 framebuffer attachments are no longer detached after every pass (every pass re-sets
+all 8 slots before drawing, and the cache tracks the real attachments exactly), and the `blend.*` properties
+of each pass are parsed once. Pack texture units that were never bound in a frame are not unbound at the end
+of the frame.
+
 All three caches are cleared at the start and end of every frame and whenever targets, shadow targets or
 custom images are destroyed or recreated, because GL may reuse deleted texture names. The log line
 `experiments (cpu caches): ...` shows which are on.

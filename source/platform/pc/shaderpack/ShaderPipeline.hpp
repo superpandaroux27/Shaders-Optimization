@@ -282,6 +282,10 @@ private:
     void InvalidateDrawBufferCache();
     void InvalidateBindCaches();
     void AttachCompositeTexture(int slot, GLuint texture);
+    void SetPassRasterState();
+    void BindCompositeFramebuffer();
+    void EndCompositePass();
+    void ReleasePassFramebuffer(bool final);
     // Experimental (tree B): which depth / shadow textures any linked program actually samples.
     enum SampledTexture
     {
@@ -293,7 +297,7 @@ private:
     void ScanSampledTextures();
     void NoteLinked(const ShaderLinkedProgram& program);
     bool DetectMemoryOps() const;
-    void ApplyPassBlend(const ShaderProgramSource& pass, const std::vector<int>& written);
+    void ApplyPassBlend(ShaderProgramSource& pass, const std::vector<int>& written);
     void CreateNoiseTexture();
     void CreateDefaultTextures();
     void ResizeTargets(int width, int height);
@@ -433,6 +437,10 @@ private:
     UnitBinding mUnitBindings[kBindCacheUnits];
     GLuint mCompositeAttached[8] = {};
     bool mCompositeAttachedValid = false;
+    // Inside RunPasses() consecutive composite passes share raster state and the composite framebuffer.
+    bool mInPassBatch = false;
+    bool mPassStateSet = false;
+    bool mPassFboBound = false;
     std::vector<int> mPendingBlockMap;
     bool mBlockMapDirty = false;
 

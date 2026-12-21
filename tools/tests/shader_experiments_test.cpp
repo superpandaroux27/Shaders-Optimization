@@ -34,6 +34,9 @@ unsigned int XGetLanguage() { return 0; }
 
 namespace
 {
+std::vector<std::string> glLog;
+GLuint fboModel[8] = {};
+int stateCalls = 0;
 int uniformCalls = 0, fbTextureCalls = 0, drawBufferCalls = 0, blits = 0, bindSamplers = 0, activeTextures = 0, bindTextures = 0, bindTextureUnits = 0, bindFramebuffers = 0;
 GLuint nextQuery = 1;
 std::set<GLuint> liveQueries;
@@ -51,7 +54,25 @@ void LCE_GL_APIENTRY FakeUniform1i(GLint, GLint) { ++uniformCalls; }
 void LCE_GL_APIENTRY FakeUniform1f(GLint, GLfloat) { ++uniformCalls; }
 void LCE_GL_APIENTRY FakeUniform3f(GLint, GLfloat, GLfloat, GLfloat) { ++uniformCalls; }
 void LCE_GL_APIENTRY FakeUniformMat4(GLint, GLsizei, GLboolean, const GLfloat*) { ++uniformCalls; }
-void LCE_GL_APIENTRY FakeFbTex(GLenum, GLenum, GLenum, GLuint, GLint) { ++fbTextureCalls; }
+void LCE_GL_APIENTRY FakeFbTex(GLenum, GLenum attachment, GLenum, GLuint texture, GLint)
+{
+    ++fbTextureCalls;
+    if (attachment >= Gl::COLOR_ATTACHMENT0 && attachment < Gl::COLOR_ATTACHMENT0 + 8)
+        fboModel[attachment - Gl::COLOR_ATTACHMENT0] = texture;  // what the real framebuffer would now hold
+}
+void LCE_GL_APIENTRY FakeDisable(GLenum cap) { ++stateCalls; glLog.push_back("Disable " + std::to_string(cap)); }
+void LCE_GL_APIENTRY FakeEnable(GLenum cap) { glLog.push_back("Enable " + std::to_string(cap)); }
+void LCE_GL_APIENTRY FakeColorMask(GLboolean, GLboolean, GLboolean, GLboolean) { ++stateCalls; }
+void LCE_GL_APIENTRY FakeDepthMask(GLboolean) { ++stateCalls; }
+void LCE_GL_APIENTRY FakeBlendFuncSeparate(GLenum a, GLenum b, GLenum c, GLenum d)
+{
+    glLog.push_back("BlendFuncSeparate " + std::to_string(a) + " " + std::to_string(b) + " " + std::to_string(c) + " " + std::to_string(d));
+}
+void LCE_GL_APIENTRY FakeDisablei(GLenum, GLuint index) { glLog.push_back("Disablei " + std::to_string(index)); }
+void LCE_GL_APIENTRY FakeBlendFuncSeparatei(GLuint index, GLenum a, GLenum b, GLenum c, GLenum d)
+{
+    glLog.push_back("BlendFuncSeparatei " + std::to_string(index) + " " + std::to_string(a) + " " + std::to_string(b) + " " + std::to_string(c) + " " + std::to_string(d));
+}
 void LCE_GL_APIENTRY FakeActiveTexture(GLenum) { ++activeTextures; }
 void LCE_GL_APIENTRY FakeBindTexture(GLenum, GLuint) { ++bindTextures; }
 void LCE_GL_APIENTRY FakeMemBarrier(GLbitfield) {}
@@ -113,7 +134,14 @@ int main()
     Gl::FramebufferTexture2D = FakeFbTex;
     Gl::ActiveTexture = FakeActiveTexture;
     Gl::BindTexture = FakeBindTexture;
-    Gl::Disable = Noop1;
+    Gl::Disable = FakeDisable;
+    Gl::Enable = FakeEnable;
+    Gl::ColorMask = FakeColorMask;
+    Gl::DepthMask = FakeDepthMask;
+    Gl::BlendFuncSeparate = FakeBlendFuncSeparate;
+    Gl::Disablei = FakeDisablei;
+    Gl::BlendFuncSeparatei = FakeBlendFuncSeparatei;
+    Gl::FramebufferTexture2D = FakeFbTex;
     Gl::MemoryBarrier = FakeMemBarrier;
     Gl::DrawBuffers = FakeDrawBuffers;
 
@@ -373,6 +401,131 @@ int main()
         pipeline.AttachCompositeTexture(0, 101);
         pipeline.AttachCompositeTexture(0, 101);
         CHECK(fbTextureCalls == 2);                      // experiment off = always attach
+    }
+
+    // ---- composite attachment cache vs the real framebuffer (randomised model test)
+    {
+        Gl::FramebufferTexture2D = FakeFbTex;
+        unsigned int seed = 99;
+        auto next = [&]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+        for (int mode = 0; mode < 2; ++mode)
+        {
+            pipeline.mExpCompositeCache = mode == 0;
+            pipeline.InvalidateBindCaches();
+            for (GLuint& slot : fboModel)
+                slot = 0;
+            for (int step = 0; step < 20000; ++step)
+            {
+                if (next() % 50 == 0)
+                {
+                    // targets destroyed: GL detaches deleted textures by itself, then the pipeline invalidates
+                    for (GLuint& slot : fboModel)
+                        slot = 0;
+                    pipeline.InvalidateBindCaches();
+                }
+                // one composite pass: random outputs, texture names from a tiny pool so repeats are common
+                int count = 1 + static_cast<int>(next() % 8);
+                GLuint wanted[8] = {};
+                for (int slot = 0; slot < count; ++slot)
+                    wanted[slot] = 1 + next() % 3;
+                for (int slot = 0; slot < count; ++slot)
+                    pipeline.AttachCompositeTexture(slot, wanted[slot]);
+                for (int slot = count; slot < 8; ++slot)
+                    pipeline.AttachCompositeTexture(slot, 0);
+                pipeline.mCompositeAttachedValid = true;
+                for (int slot = 0; slot < 8; ++slot)
+                    CHECK(fboModel[slot] == wanted[slot]);  // the pass would render into the right textures
+                pipeline.EndCompositePass();
+            }
+        }
+        pipeline.mExpCompositeCache = true;
+    }
+
+    // ---- composite batch: raster state, framebuffer binding
+    {
+        pipeline.mExpCompositeCache = true;
+        pipeline.InvalidateBindCaches();
+        pipeline.mInPassBatch = true;
+        stateCalls = 0;
+        pipeline.SetPassRasterState();
+        CHECK(stateCalls == 8);
+        pipeline.SetPassRasterState();
+        pipeline.SetPassRasterState();
+        CHECK(stateCalls == 8);                         // same batch: set once
+        bindFramebuffers = 0;
+        pipeline.BindCompositeFramebuffer();
+        pipeline.BindCompositeFramebuffer();
+        CHECK(bindFramebuffers == 1);
+        pipeline.ReleasePassFramebuffer(false);
+        CHECK(bindFramebuffers == 1);                   // stays bound between passes of a batch
+        pipeline.ReleasePassFramebuffer(true);
+        CHECK(bindFramebuffers == 2 && !pipeline.mPassFboBound);  // the final pass always unbinds
+        pipeline.mInPassBatch = false;
+        stateCalls = 0;
+        pipeline.SetPassRasterState();
+        pipeline.SetPassRasterState();
+        CHECK(stateCalls == 16);                        // outside a batch (final pass): never skipped
+        bindFramebuffers = 0;
+        pipeline.BindCompositeFramebuffer();
+        pipeline.BindCompositeFramebuffer();
+        pipeline.ReleasePassFramebuffer(false);
+        CHECK(bindFramebuffers == 3);
+
+        // RunPasses() on a family with no passes must leave no batch state behind
+        pipeline.mPassFboBound = true;
+        bindFramebuffers = 0;
+        pipeline.RunPasses(ShaderPass_Composite);
+        CHECK(!pipeline.mInPassBatch && !pipeline.mPassStateSet && !pipeline.mPassFboBound);
+        CHECK(bindFramebuffers == 1);                   // unbinds once at the end of the batch
+        pipeline.mExpCompositeCache = false;
+        pipeline.mInPassBatch = true;
+        stateCalls = 0;
+        pipeline.SetPassRasterState();
+        pipeline.SetPassRasterState();
+        CHECK(stateCalls == 16);                        // experiment off = original behaviour
+        pipeline.mInPassBatch = false;
+        pipeline.mExpCompositeCache = true;
+    }
+
+    // ---- cached pass blend produces exactly the same GL calls as the original code
+    {
+        Gl::Disable = FakeDisable;
+        Gl::Enable = FakeEnable;
+        Gl::ColorMask = FakeColorMask;
+        Gl::DepthMask = FakeDepthMask;
+        Gl::BlendFuncSeparate = FakeBlendFuncSeparate;
+        Gl::Disablei = FakeDisablei;
+        Gl::BlendFuncSeparatei = FakeBlendFuncSeparatei;
+        ShaderMacros none;
+        ShaderPackOptions options;
+        ShaderPackManager::Get().mProperties = ShaderPackProperties();
+        ShaderPackManager::Get().mProperties.Parse(
+            "blend.compositeA=SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ZERO\n"
+            "blend.compositeA.colortex1=off\n"
+            "blend.compositeA.colortex2=ONE ONE ONE ONE\n"
+            "blend.compositeB=SRC_ALPHA BOGUS ONE ZERO\n"
+            "blend.compositeC=off\n",
+            none, none, options);
+        const std::vector<int> written = {0, 1, 2};
+        const char* names[] = {"compositeA", "compositeB", "compositeC", "compositeD"};
+        for (const char* name : names)
+        {
+            std::vector<std::string> logs[2];
+            for (int mode = 0; mode < 2; ++mode)
+            {
+                pipeline.mExpCompositeCache = mode == 1;
+                ShaderProgramSource pass;
+                pass.name = name;
+                for (int repeat = 0; repeat < 3; ++repeat)  // repeats exercise the cached path
+                {
+                    glLog.clear();
+                    pipeline.ApplyPassBlend(pass, written);
+                    logs[mode] = glLog;
+                }
+            }
+            CHECK(logs[0] == logs[1]);
+        }
+        pipeline.mExpCompositeCache = true;
     }
 
     // ---- profiler level parsing

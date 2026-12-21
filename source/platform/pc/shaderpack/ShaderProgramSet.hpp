@@ -149,6 +149,17 @@ struct ShaderProgramCache
     bool passValid = false;
     float passScale = 1.0f;
     bool passFlip[16] = {};
+    // resolved blend.<pass>[.colortexN] properties of a composite pass
+    struct PassBlendBuffer
+    {
+        int index = 0;
+        int mode = 0;  // 0 = leave as is, 1 = blending off for this draw buffer, 2 = own blend function
+        GLenum factors[4] = {};
+    };
+    bool blendValid = false;
+    bool blendEnabled = false;
+    GLenum blendFactors[4] = {};
+    std::vector<PassBlendBuffer> blendBuffers;
 };
 
 struct ShaderProgramSource

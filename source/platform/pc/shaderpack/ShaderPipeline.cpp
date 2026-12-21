@@ -2602,7 +2602,50 @@ void ShaderPipeline::InvalidateBindCaches()
     for (UnitBinding& binding : mUnitBindings)
         binding = UnitBinding();
     mCompositeAttachedValid = false;
+    mPassFboBound = false;  // forces a rebind and a raster-state reset at the next pass
+    mPassStateSet = false;
     InvalidateDrawBufferCache();
+}
+
+void ShaderPipeline::SetPassRasterState()
+{
+    if (mExpCompositeCache && mInPassBatch && mPassStateSet)
+        return;  // an earlier pass of this batch already set it and nothing in a pass changes it
+    Gl::Disable(Gl::SCISSOR_TEST);
+    Gl::Disable(Gl::DEPTH_TEST);
+    Gl::Disable(Gl::STENCIL_TEST);
+    Gl::Disable(Gl::CULL_FACE);
+    Gl::Disable(Gl::BLEND);
+    Gl::Disable(Gl::POLYGON_OFFSET_FILL);
+    Gl::ColorMask(1, 1, 1, 1);
+    Gl::DepthMask(0);
+    mPassStateSet = mExpCompositeCache && mInPassBatch;
+}
+
+void ShaderPipeline::BindCompositeFramebuffer()
+{
+    if (mExpCompositeCache && mInPassBatch && mPassFboBound)
+        return;
+    Gl::BindFramebuffer(Gl::FRAMEBUFFER, mCompositeFramebuffer);
+    mPassFboBound = mExpCompositeCache && mInPassBatch;
+}
+
+// The baseline detached all 8 attachments after every pass. Every pass re-sets all 8 slots before it draws,
+// so with the cache on the attachments are simply left alone and the cache stays an exact copy of the FBO.
+void ShaderPipeline::EndCompositePass()
+{
+    if (mExpCompositeCache)
+        return;
+    for (int attachment = 0; attachment < 8; ++attachment)
+        Gl::FramebufferTexture2D(Gl::FRAMEBUFFER, Gl::COLOR_ATTACHMENT0 + attachment, Gl::TEXTURE_2D, 0, 0);
+}
+
+void ShaderPipeline::ReleasePassFramebuffer(bool final)
+{
+    if (!final && mExpCompositeCache && mInPassBatch)
+        return;  // RunPasses() unbinds once after the last pass
+    Gl::BindFramebuffer(Gl::FRAMEBUFFER, 0);
+    mPassFboBound = false;
 }
 
 void ShaderPipeline::AttachCompositeTexture(int slot, GLuint texture)
@@ -3019,9 +3062,66 @@ void ShaderPipeline::Barrier()
         Gl::MemoryBarrier(Gl::ALL_BARRIER_BITS);
 }
 
-void ShaderPipeline::ApplyPassBlend(const ShaderProgramSource& pass, const std::vector<int>& written)
+void ShaderPipeline::ApplyPassBlend(ShaderProgramSource& pass, const std::vector<int>& written)
 {
     Gl::Disable(Gl::BLEND);
+    if (mExpCompositeCache)
+    {
+        ShaderProgramCache& cache = pass.cache;
+        if (!cache.blendValid)
+        {
+            cache.blendEnabled = false;
+            cache.blendBuffers.clear();
+            std::vector<std::string> parts = Split(ProgramProperty("blend.", pass.name));
+            bool valid = parts.size() >= 4;
+            for (int index = 0; valid && index < 4; ++index)
+            {
+                bool factorValid = false;
+                cache.blendFactors[index] = BlendFactor(parts[static_cast<size_t>(index)], factorValid);
+                valid = factorValid;
+            }
+            cache.blendEnabled = valid;
+            if (valid)
+            {
+                for (size_t index = 0; index < written.size(); ++index)
+                {
+                    ShaderProgramCache::PassBlendBuffer entry;
+                    entry.index = static_cast<int>(index);
+                    std::string value =
+                        ProgramProperty("blend.", pass.name + ".colortex" + std::to_string(written[index]));
+                    std::vector<std::string> bufferParts = Split(value);
+                    if (bufferParts.size() == 1 && (bufferParts[0] == "off" || bufferParts[0] == "false"))
+                    {
+                        entry.mode = 1;
+                    }
+                    else if (bufferParts.size() >= 4)
+                    {
+                        bool factorsValid = true;
+                        for (int part = 0; part < 4 && factorsValid; ++part)
+                            entry.factors[part] = BlendFactor(bufferParts[static_cast<size_t>(part)], factorsValid);
+                        entry.mode = factorsValid ? 2 : 0;
+                    }
+                    if (entry.mode != 0)
+                        cache.blendBuffers.push_back(entry);
+                }
+            }
+            cache.blendValid = true;
+        }
+        if (!cache.blendEnabled)
+            return;
+        Gl::Enable(Gl::BLEND);
+        Gl::BlendFuncSeparate(cache.blendFactors[0], cache.blendFactors[1], cache.blendFactors[2],
+                              cache.blendFactors[3]);
+        for (const ShaderProgramCache::PassBlendBuffer& entry : cache.blendBuffers)
+        {
+            if (entry.mode == 1)
+                Gl::Disablei(Gl::BLEND, static_cast<GLuint>(entry.index));
+            else if (Gl::BlendFuncSeparatei != nullptr)
+                Gl::BlendFuncSeparatei(static_cast<GLuint>(entry.index), entry.factors[0], entry.factors[1],
+                                       entry.factors[2], entry.factors[3]);
+        }
+        return;
+    }
     std::vector<std::string> parts = Split(ProgramProperty("blend.", pass.name));
     if (parts.size() < 4)
         return;
@@ -3410,8 +3510,17 @@ void ShaderPipeline::SetFirstVertex(int firstVertex)
 
 void ShaderPipeline::RunPasses(int family)
 {
+    mInPassBatch = true;
+    mPassStateSet = false;
     for (ShaderProgramSource* pass : mPrograms.Passes(family))
         RunPass(*pass, false, 0, 0, 0);
+    mInPassBatch = false;
+    mPassStateSet = false;
+    if (mPassFboBound)
+    {
+        Gl::BindFramebuffer(Gl::FRAMEBUFFER, 0);
+        mPassFboBound = false;
+    }
 }
 
 void ShaderPipeline::RunPass(ShaderProgramSource& pass, bool final, GLuint mainFramebuffer, int screenWidth,
@@ -3422,6 +3531,7 @@ void ShaderPipeline::RunPass(ShaderProgramSource& pass, bool final, GLuint mainF
     if (!pass.compute.empty())
     {
         Gl::BindFramebuffer(Gl::FRAMEBUFFER, 0);
+        mPassFboBound = false;
         for (ShaderComputeSource& compute : pass.compute)
             RunCompute(pass, compute);
     }
@@ -3440,18 +3550,12 @@ void ShaderPipeline::RunPass(ShaderProgramSource& pass, bool final, GLuint mainF
         return;
     }
 
-    Gl::Disable(Gl::SCISSOR_TEST);
-    Gl::Disable(Gl::DEPTH_TEST);
-    Gl::Disable(Gl::STENCIL_TEST);
-    Gl::Disable(Gl::CULL_FACE);
-    Gl::Disable(Gl::BLEND);
-    Gl::Disable(Gl::POLYGON_OFFSET_FILL);
-    Gl::ColorMask(1, 1, 1, 1);
-    Gl::DepthMask(0);
+    SetPassRasterState();
 
     std::vector<int> written;
     if (final)
     {
+        mPassFboBound = false;
         Gl::BindFramebuffer(Gl::FRAMEBUFFER, mainFramebuffer);
         GLenum buffer = Gl::COLOR_ATTACHMENT0;
         Gl::DrawBuffers(1, &buffer);
@@ -3459,7 +3563,7 @@ void ShaderPipeline::RunPass(ShaderProgramSource& pass, bool final, GLuint mainF
     }
     else
     {
-        Gl::BindFramebuffer(Gl::FRAMEBUFFER, mCompositeFramebuffer);
+        BindCompositeFramebuffer();
         GLenum buffers[8];
         int count = 0;
         int width = mWidth;
@@ -3552,11 +3656,10 @@ void ShaderPipeline::RunPass(ShaderProgramSource& pass, bool final, GLuint mainF
             if (pass.cache.passFlip[buffer])
                 target.current = 1 - target.current;
         }
-        for (int attachment = 0; attachment < 8; ++attachment)
-            Gl::FramebufferTexture2D(Gl::FRAMEBUFFER, Gl::COLOR_ATTACHMENT0 + attachment, Gl::TEXTURE_2D, 0, 0);
+        EndCompositePass();
         ++mBindingsStamp;
     }
-    Gl::BindFramebuffer(Gl::FRAMEBUFFER, 0);
+    ReleasePassFramebuffer(final);
 }
 
 void ShaderPipeline::ReadCenterDepth()
@@ -3608,6 +3711,9 @@ void ShaderPipeline::EndWorld(GLuint mainFramebuffer, int screenWidth, int scree
 
     for (int unit = ShaderTextureUnit_Normals; unit < ShaderTextureUnit_FirstPack + 24; ++unit)
     {
+        // pack units are only ever bound through BindSamplers; one it never touched this frame needs no unbind
+        if (mExpBindCache && unit >= ShaderTextureUnit_FirstPack && unit < kBindCacheUnits && !mUnitBindings[unit].valid)
+            continue;
         Gl::ActiveTexture(Gl::TEXTURE0 + static_cast<GLenum>(unit));
         Gl::BindTexture(Gl::TEXTURE_2D, 0);
         Gl::BindSampler(static_cast<GLuint>(unit), 0);
